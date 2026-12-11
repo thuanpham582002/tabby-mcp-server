@@ -1,7 +1,8 @@
 import { Component, HostBinding, OnInit } from '@angular/core';
-import { ConfigService } from 'tabby-core';
+import { ConfigService, PlatformService } from 'tabby-core';
 import { McpService } from '../services/mcpService';
 import { McpLoggerService } from '../services/mcpLogger.service';
+import { LOOPBACK_HOST, isLoopbackHost } from '../services/mcpAuth';
 
 /** @hidden */
 @Component({
@@ -12,7 +13,10 @@ export class McpSettingsTabComponent implements OnInit {
     isServerRunning = false;
     serverUrl: string = 'http://localhost:3001';
     port: number = 3001;
-    listenHost: string = '127.0.0.1';
+    listenHost: string = LOOPBACK_HOST;
+    authEnabled: boolean = true;
+    authToken: string = '';
+    showAuthToken: boolean = false;
     enableDebugLogging: boolean = false;
     startOnBoot: boolean = true;
 
@@ -24,6 +28,7 @@ export class McpSettingsTabComponent implements OnInit {
 
     constructor(
         public config: ConfigService,
+        private platform: PlatformService,
         private mcpService: McpService,
         private logger: McpLoggerService
     ) {
@@ -60,7 +65,7 @@ export class McpSettingsTabComponent implements OnInit {
                     startOnBoot: true,
                     enabled: true,
                     port: 3001,
-                    listenHost: '127.0.0.1',
+                    listenHost: LOOPBACK_HOST,
                     serverUrl: 'http://localhost:3001',
                     enableDebugLogging: false,
                     pairProgrammingMode: {
@@ -92,7 +97,9 @@ export class McpSettingsTabComponent implements OnInit {
             if (this.config.store.mcp) {
                 this.serverUrl = this.config.store.mcp.serverUrl || 'http://localhost:3001';
                 this.port = this.config.store.mcp.port || 3001;
-                this.listenHost = this.config.store.mcp.listenHost || '127.0.0.1';
+                this.listenHost = this.config.store.mcp.listenHost || LOOPBACK_HOST;
+                this.authEnabled = this.config.store.mcp.authEnabled !== false;
+                this.authToken = this.mcpService.ensureAuthToken();
                 this.enableDebugLogging = !!this.config.store.mcp.enableDebugLogging;
                 this.startOnBoot = this.config.store.mcp.startOnBoot !== false; // Default to true if not set
 
@@ -158,10 +165,40 @@ export class McpSettingsTabComponent implements OnInit {
             }
             this.config.store.mcp.listenHost = this.listenHost;
             this.config.save();
-            this.logger.info(`Listen host updated to: ${this.listenHost}`);
+            this.logger.info(`Listen host updated to: ${this.listenHost} (restart the server to apply)`);
         } catch (error) {
             console.error('Error saving listen host:', error);
         }
+    }
+
+    get isNetworkExposed(): boolean {
+        return !isLoopbackHost(this.listenHost);
+    }
+
+    get sseUrl(): string {
+        return `${this.serverUrl.replace(/\/+$/, '')}/sse`;
+    }
+
+    saveAuthEnabled(): void {
+        try {
+            this.config.store.mcp.authEnabled = this.authEnabled;
+            this.config.save();
+            this.logger.info(`Auth ${this.authEnabled ? 'enabled' : 'disabled'}`);
+        } catch (error) {
+            this.logger.error('Error saving auth setting', error);
+        }
+    }
+
+    copyAuthToken(): void {
+        this.platform.setClipboard({ text: this.authToken });
+    }
+
+    regenerateAuthToken(): void {
+        if (!confirm('Regenerate the auth token? Connected clients stop working until they are updated with the new token.')) {
+            return;
+        }
+        this.authToken = this.mcpService.regenerateAuthToken();
+        this.logger.info('Auth token regenerated');
     }
 
     async startServer(): Promise<void> {

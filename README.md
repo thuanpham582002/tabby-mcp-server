@@ -84,25 +84,33 @@ bash scripts/copy_to_plugin_folder.sh
 
 1. Start or restart Tabby
 2. Open at least one terminal tab
-3. Verify the MCP server is running:
+3. Copy the auth token from **Settings → Plugins → MCP → Auth Token** (see [Authentication](#authentication)):
+
+```bash
+export TABBY_MCP_TOKEN=<your-token>
+```
+
+4. Verify the MCP server is running:
 
 ```bash
 curl http://localhost:3001/health
 # OK
 ```
 
-4. List Tabby terminal sessions:
+5. List Tabby terminal sessions:
 
 ```bash
 curl -X POST http://localhost:3001/api/tool/get_ssh_session_list \
+  -H "Authorization: Bearer $TABBY_MCP_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{}'
 ```
 
-5. Execute a command in a session:
+6. Execute a command in a session:
 
 ```bash
 curl -X POST http://localhost:3001/api/tool/exec_command \
+  -H "Authorization: Bearer $TABBY_MCP_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"command":"pwd","tabId":"0"}'
 ```
@@ -119,6 +127,22 @@ HTTP test API:   http://localhost:3001/api/tool/<tool-name>
 
 The Tabby plugin must be running before clients can connect.
 
+### Authentication
+
+The server requires a bearer token on `/sse` and `/api/tool/*` (`/health` is open). `/messages` is authorized by the session ID that `/sse` hands out, so MCP clients don't need to send the token there; a session stops working once the token it connected with is regenerated, or when auth is turned back on. A random token is generated on first start; copy or regenerate it in **Settings → Plugins → MCP → Auth Token**.
+
+Clients send it as a header:
+
+```text
+Authorization: Bearer <token>
+```
+
+If your client cannot set headers, append it to the URL instead: `http://localhost:3001/sse?token=<token>`. The header is safer, because URLs can end up in logs.
+
+By default the server listens on `127.0.0.1` only and rejects requests whose `Host` header is not a loopback name (this blocks DNS rebinding). To allow remote clients, set **Listen Address** (`listenHost`) to `0.0.0.0`, or `::` for IPv4 and IPv6 (see [Configuration](#configuration)); on any non-loopback address the token is always required. You can turn auth off only while listening on localhost. Turning it off lets any local process run commands in your terminals.
+
+The token is stored in plain text in Tabby's config file, and Tabby config sync uploads it along with the rest of your settings. Over all interfaces, traffic is plain HTTP, so anyone who can watch your network traffic can read the token. Use it only on trusted networks, or tunnel the connection (for example `ssh -L 3001:127.0.0.1:3001`).
+
 ### SSE clients
 
 Use this configuration for clients that support SSE MCP servers directly:
@@ -128,7 +152,10 @@ Use this configuration for clients that support SSE MCP servers directly:
   "mcpServers": {
     "tabby-mcp": {
       "type": "sse",
-      "url": "http://localhost:3001/sse"
+      "url": "http://localhost:3001/sse",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
     }
   }
 }
@@ -145,7 +172,8 @@ For Cursor-style clients, place it in the MCP config file, for example:
 If your Claude Code version supports SSE MCP servers:
 
 ```bash
-claude mcp add --transport sse tabby-mcp http://localhost:3001/sse
+claude mcp add --transport sse tabby-mcp http://localhost:3001/sse \
+  --header "Authorization: Bearer <token>"
 ```
 
 If your setup uses JSON config, use the [SSE clients](#sse-clients) configuration.
@@ -159,13 +187,16 @@ Use the SSE MCP server configuration supported by your Codex client:
   "mcpServers": {
     "tabby-mcp": {
       "type": "sse",
-      "url": "http://localhost:3001/sse"
+      "url": "http://localhost:3001/sse",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
     }
   }
 }
 ```
 
-For TOML-based configs, map the same SSE URL using your client's supported SSE MCP syntax.
+For TOML-based configs, map the same SSE URL and header using your client's supported SSE MCP syntax.
 
 ## Tools
 
@@ -187,6 +218,8 @@ Default plugin configuration:
     "startOnBoot": true,
     "port": 3001,
     "listenHost": "127.0.0.1",
+    "authEnabled": true,
+    "authToken": "<generated on first start>",
     "serverUrl": "http://localhost:3001",
     "enableDebugLogging": true,
     "pairProgrammingMode": {
@@ -203,7 +236,8 @@ Configure these options in Tabby under **Settings → Plugins → MCP**.
 To accept connections from other machines or environments such as WSL, set
 `listenHost` to `0.0.0.0` in the MCP settings. This makes the server reachable
 over the network; use an address reachable from your MCP client in its server
-URL and apply any needed firewall restrictions.
+URL and apply any needed firewall restrictions. Clients must send the auth token
+(see [Authentication](#authentication)).
 
 ### Pair Programming Mode
 

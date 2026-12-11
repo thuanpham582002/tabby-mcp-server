@@ -30,7 +30,10 @@
       )
         i.fas.fa-save.mr-1
         span Save
-    .text-muted The address the MCP server listens on (use 0.0.0.0 to allow network connections)
+    .text-muted
+      | 127.0.0.1 (default) accepts connections from this machine only (also on [::1]). Use 0.0.0.0, or :: for IPv4 and IPv6, to allow network connections. Restart the server to apply.
+    .alert.alert-warning.mt-2(*ngIf='isNetworkExposed')
+      | Other machines on your network can reach this server and run commands in your terminals. The auth token is always required in this mode.
 
   .form-group
     label Port
@@ -45,6 +48,48 @@
         i.fas.fa-save.mr-1
         span Save
     .text-muted The port number for the MCP server
+
+  .form-group
+    label Require Auth Token
+    .d-flex
+      toggle(
+        [ngModel]='authEnabled || isNetworkExposed',
+        (ngModelChange)='authEnabled = $event',
+        [disabled]='isNetworkExposed',
+      )
+      button.btn.btn-secondary.ml-2(
+        (click)='saveAuthEnabled()',
+        [disabled]='isNetworkExposed',
+      )
+        i.fas.fa-save.mr-1
+        span Save
+    .text-muted {{ isNetworkExposed ? 'Always required unless listening on localhost' : 'Clients must send the token. Turning this off lets any local process use the server.' }}
+
+  .form-group
+    label Auth Token
+    .d-flex
+      input.form-control.mr-2(
+        [type]='showAuthToken ? "text" : "password"',
+        [value]='authToken',
+        readonly,
+      )
+      button.btn.btn-secondary.mr-2(
+        (click)='showAuthToken = !showAuthToken',
+        [title]='showAuthToken ? "Hide token" : "Show token"',
+      )
+        i.fas([class.fa-eye]='!showAuthToken', [class.fa-eye-slash]='showAuthToken')
+      button.btn.btn-secondary.mr-2((click)='copyAuthToken()', title='Copy token')
+        i.fas.fa-copy
+      button.btn.btn-warning((click)='regenerateAuthToken()', title='Regenerate token')
+        i.fas.fa-sync
+    .text-muted
+      | Send as
+      code  Authorization: Bearer &lt;token&gt;
+      |  to
+      code  {{sseUrl}}
+      | , or append
+      code  ?token=&lt;token&gt;
+      |  if your client cannot set headers.
 
   .form-group
     label Start on Boot
