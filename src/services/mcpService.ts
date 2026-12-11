@@ -3,7 +3,7 @@ import { Injectable } from '@angular/core';
 import { ExecToolCategory } from '../tools/terminal';
 import { ToolCategory } from '../type/types';
 
-import express, { Request, Response } from "express";
+import express, { NextFunction, Request, Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { z } from 'zod';
@@ -11,7 +11,29 @@ import { IncomingMessage, ServerResponse } from 'http';
 import { ConfigService } from 'tabby-core';
 import * as http from 'http';
 import { McpLoggerService } from './mcpLogger.service';
-import { log } from 'console';
+import {
+  LOOPBACK_HOST,
+  extractToken,
+  generateAuthToken,
+  isLoopbackHost,
+  tokensMatch,
+} from './mcpAuth';
+
+interface Session {
+  transport: SSEServerTransport;
+  // Token the /sse request authenticated with; undefined if auth was off.
+  token?: string;
+}
+
+function listenOn(server: http.Server, port: number, host: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+}
 
 /**
  * The main MCP server service for Tabby
@@ -20,11 +42,13 @@ import { log } from 'console';
 @Injectable({ providedIn: 'root' })
 export class McpService {
   private server: McpServer;
-  private transports: { [sessionId: string]: SSEServerTransport } = {};
+  private sessions = new Map<string, Session>();
   private app: express.Application;
-  private isRunning = false;
   private toolCategories: ToolCategory[] = [];
-  private httpServer: http.Server;
+  private servers: http.Server[] = [];
+  // Set at start: true in localhost mode. Enables the Host-header check and
+  // allows auth to be turned off.
+  private localOnly = true;
   // Interval for SSE keep-alive comments. Keeps idle proxies/NAT from reaping
   // the stream and lets a failed write reveal a dead socket. See issue #8.
   private readonly SSE_HEARTBEAT_INTERVAL_MS = 15000;
@@ -79,10 +103,33 @@ export class McpService {
     // IT WILL CAUSE PROBLEMS : MCP: Failed to reload client: Error POSTing to endpoint (HTTP 400): InternalServerError: stream is not readable
     // this.app.use(express.json());
 
-    // Health check endpoint
+    this.app.use(this.checkHostHeader);
+
+    // Routes registered before requireAuth are not token-checked.
     this.app.get('/health', (_, res) => {
       res.status(200).send('OK');
     });
+
+    // The SDK builds this URL itself (`/messages?sessionId=`), so a ?token= is not
+    // carried over. The sessionId, handed out only over /sse, is the credential.
+    this.app.post("/messages", async (req: Request, res: Response) => {
+      const sessionId = req.query.sessionId;
+      const session = typeof sessionId === 'string' ? this.sessions.get(sessionId) : undefined;
+      if (!session) {
+        res.status(400).send('No transport found for sessionId');
+        return;
+      }
+      if (!this.isSessionAuthorized(session)) {
+        this.logger.warn(`Closing session ${sessionId}: auth token changed or auth re-enabled`);
+        session.transport.close();
+        res.status(401).send('Unauthorized');
+        return;
+      }
+      this.logger.info(`Received message for sessionId ${sessionId}`);
+      await session.transport.handlePostMessage(req, res);
+    });
+
+    this.app.use(this.requireAuth);
 
     this.app.get("/sse", async (req: Request, res: Response) => {
       this.logger.info("Establishing new SSE connection");
@@ -93,7 +140,7 @@ export class McpService {
       const sessionId = transport.sessionId;
       this.logger.info(`New SSE connection established for sessionId ${sessionId}`);
 
-      this.transports[sessionId] = transport;
+      this.sessions.set(sessionId, { transport, token: res.locals.authToken });
 
       let heartbeat: ReturnType<typeof setInterval> | undefined;
       const cleanup = () => {
@@ -101,8 +148,7 @@ export class McpService {
           clearInterval(heartbeat);
           heartbeat = undefined;
         }
-        if (this.transports[sessionId]) {
-          delete this.transports[sessionId];
+        if (this.sessions.delete(sessionId)) {
           this.logger.info(`SSE connection closed for sessionId ${sessionId}`);
         }
       };
@@ -132,18 +178,68 @@ export class McpService {
       }, this.SSE_HEARTBEAT_INTERVAL_MS);
     });
 
-    this.app.post("/messages", async (req: Request, res: Response) => {
-      const sessionId = req.query.sessionId as string;
-      if (!this.transports[sessionId]) {
-        res.status(400).send(`No transport found for sessionId ${sessionId}`);
-        return;
-      }
-      this.logger.info(`Received message for sessionId ${sessionId}`);
-      await this.transports[sessionId].handlePostMessage(req, res);
-    });
-  
     // Configure API endpoints for tool access via HTTP
     this.configureToolEndpoints();
+  }
+
+  /**
+   * In localhost mode, only accept loopback Host headers (blocks DNS rebinding).
+   */
+  private checkHostHeader = (req: Request, res: Response, next: NextFunction): void => {
+    if (this.localOnly && !isLoopbackHost(req.hostname)) {
+      this.logger.warn(`Rejected request with Host header: ${req.headers.host}`);
+      res.status(403).send('Forbidden');
+      return;
+    }
+    next();
+  };
+
+  private isAuthDisabled(): boolean {
+    return this.config.store.mcp.authEnabled === false && this.localOnly;
+  }
+
+  /**
+   * Token check for every route registered after it. Reads config per request,
+   * so token and auth changes apply without a restart.
+   */
+  private requireAuth = (req: Request, res: Response, next: NextFunction): void => {
+    const token = this.config.store.mcp.authToken;
+    if (tokensMatch(extractToken(req), token)) {
+      res.locals.authToken = token;
+      next();
+      return;
+    }
+    if (this.isAuthDisabled()) {
+      next();
+      return;
+    }
+    this.logger.warn(`Rejected unauthenticated request to ${req.path}`);
+    res.status(401).set('WWW-Authenticate', 'Bearer').send('Unauthorized');
+  };
+
+  /**
+   * A session stays valid only while the token it opened with is current, or
+   * auth is off. Covers changes from any source (settings, config file, sync).
+   */
+  private isSessionAuthorized(session: Session): boolean {
+    return this.isAuthDisabled() || tokensMatch(session.token, this.config.store.mcp.authToken);
+  }
+
+  /**
+   * Return the auth token, generating and saving one if none exists yet.
+   */
+  public ensureAuthToken(): string {
+    return this.config.store.mcp.authToken || this.regenerateAuthToken();
+  }
+
+  /**
+   * Replace the auth token. Sessions opened with the old one stop working.
+   */
+  public regenerateAuthToken(): string {
+    const token = generateAuthToken();
+    this.config.store.mcp.authToken = token;
+    this.config.save();
+    return token;
   }
 
   /**
@@ -174,32 +270,43 @@ export class McpService {
   /**
    * Initialize the MCP service
    */
-  public initialize(port: number, host = '127.0.0.1'): Promise<void> {
-    return new Promise((resolve, reject) => {
-      try {
-        // Create and start the HTTP server
-        const httpServer = http.createServer(this.app);
+  public async initialize(port: number, host: string = LOOPBACK_HOST): Promise<void> {
+    // A second set of listeners would orphan the first (stop() could not close it).
+    if (this.servers.length) {
+      this.logger.info('[MCP Service] Already running');
+      return;
+    }
+    this.ensureAuthToken();
+    this.localOnly = isLoopbackHost(host);
+    // `localhost` may resolve to IPv4 or IPv6 first, so localhost mode listens on
+    // both. Only the first address is required.
+    const addresses = this.localOnly ? [LOOPBACK_HOST, '::1'] : [host];
 
-        // Start the server
-        httpServer.listen(port, host, () => {
-          this.logger.info(`[MCP Service] MCP server listening on ${host}:${port}`);
-          this.isRunning = true;
-          this.httpServer = httpServer;
-          resolve();
-        });
+    const servers = addresses.map(() => {
+      const server = http.createServer(this.app);
+      server.on('error', (err) => this.logger.error('[MCP Service] MCP server error:', err));
+      return server;
+    });
+    this.servers = servers;
 
-        // Handle server errors
-        httpServer.on('error', (err) => {
-          this.logger.error('[MCP Service] MCP server error:', err);
-          this.isRunning = false;
-          reject(err);
-        });
-      } catch (err) {
-        this.logger.error('[MCP Service] Failed to initialize MCP server:', err);
-        this.isRunning = false;
-        reject(err);
+    const results = await Promise.allSettled(
+      servers.map((server, i) => listenOn(server, port, addresses[i]))
+    );
+    if (results[0].status === 'rejected') {
+      await this.stop();
+      throw results[0].reason;
+    }
+    results.forEach((result, i) => {
+      if (result.status === 'rejected') {
+        this.logger.warn(`[MCP Service] Not listening on ${addresses[i]}:${port}: ${result.reason?.message}`);
+        this.servers = this.servers.filter(server => server !== servers[i]);
+      } else {
+        this.logger.info(`[MCP Service] MCP server listening on ${addresses[i]}:${port}`);
       }
     });
+    if (!this.localOnly) {
+      this.logger.warn('[MCP Service] Listening on all interfaces; auth token is always required');
+    }
   }
 
   /**
@@ -214,22 +321,24 @@ export class McpService {
    * Stop the MCP service
    */
   public async stop(): Promise<void> {
-    if (!this.isRunning) {
+    if (!this.servers.length) {
       this.logger.info('[MCP Service] Not running');
       return;
     }
 
     try {
-      // Close all active transports
-      Object.values(this.transports).forEach(transport => {
-        transport.close();
-      });
-      
-      if (this.httpServer) {
-        this.httpServer.close();
-      }
-      
-      this.isRunning = false;
+      this.sessions.forEach(session => session.transport.close());
+      this.sessions.clear();
+
+      // Drop open connections too, so none outlive this bind (a restart may use
+      // a different listen address and auth policy).
+      const servers = this.servers;
+      this.servers = [];
+      await Promise.all(servers.map(server => new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      })));
+
       this.logger.info('[MCP Service] MCP server stopped');
     } catch (err) {
       this.logger.error('[MCP Service] Failed to stop MCP server:', err);
@@ -250,7 +359,7 @@ export class McpService {
    * @returns true if the server is running, false otherwise
    */
   public isServerRunning(): boolean {
-    return this.isRunning;
+    return this.servers.some(server => server.listening);
   }
 }
 

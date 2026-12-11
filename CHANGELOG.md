@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- Added bearer token authentication for every route except `/health`. A token is generated on first start and can be shown, copied or regenerated in settings. `?token=` is accepted for clients that cannot send headers. `/messages` is authorized by its SSE session, which stops working once its token is regenerated or auth is re-enabled.
+- Auth can be turned off only while `listenHost` is a loopback address; on any other address the token is always required.
+- In localhost mode, requests with a non-loopback `Host` header are rejected, which blocks DNS rebinding.
+- Localhost mode also listens on `[::1]`, so `localhost` URLs work when they resolve to IPv6.
+- Stopping the server now closes open connections, and starting it while it is already running is a no-op.
+
+### Breaking
+- Existing MCP client configs must add `Authorization: Bearer <token>` (or `?token=<token>`).
+
 ## [1.1.0] - 2026-10-08
 
 ### Added
