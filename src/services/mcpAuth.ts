@@ -13,6 +13,21 @@ export function isLoopbackHost(host: unknown): boolean {
   return typeof host === 'string' && LOOPBACK_NAMES.has(host.replace(/^\[(.*)\]$/, '$1').toLowerCase());
 }
 
+/**
+ * Whether an Origin header is absent (non-browser clients) or names a
+ * loopback host. `null` and malformed origins are rejected.
+ */
+export function isLoopbackOrigin(origin: unknown): boolean {
+  if (origin === undefined) {
+    return true;
+  }
+  try {
+    return isLoopbackHost(new URL(String(origin)).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function generateAuthToken(): string {
   return randomBytes(32).toString('hex');
 }

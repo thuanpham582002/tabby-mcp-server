@@ -175,8 +175,8 @@ export class McpSettingsTabComponent implements OnInit {
         return !isLoopbackHost(this.listenHost);
     }
 
-    get sseUrl(): string {
-        return `${this.serverUrl.replace(/\/+$/, '')}/sse`;
+    get mcpUrl(): string {
+        return `${this.serverUrl.replace(/\/+$/, '')}/mcp`;
     }
 
     saveAuthEnabled(): void {

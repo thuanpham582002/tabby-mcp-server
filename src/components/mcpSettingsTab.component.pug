@@ -86,10 +86,14 @@
       | Send as
       code  Authorization: Bearer &lt;token&gt;
       |  to
-      code  {{sseUrl}}
+      code  {{mcpUrl}}
       | , or append
       code  ?token=&lt;token&gt;
-      |  if your client cannot set headers.
+      |  if your client cannot set headers. Clients without Streamable HTTP support can use
+      code  /sse
+      |  instead of
+      code  /mcp
+      | .
 
   .form-group
     label Start on Boot

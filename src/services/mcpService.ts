@@ -1,11 +1,12 @@
 import { Injectable } from '@angular/core';
 
 import { ExecToolCategory } from '../tools/terminal';
-import { ToolCategory } from '../type/types';
 
 import express, { NextFunction, Request, Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { z } from 'zod';
 import { IncomingMessage, ServerResponse } from 'http';
 import { ConfigService } from 'tabby-core';
@@ -16,6 +17,7 @@ import {
   extractToken,
   generateAuthToken,
   isLoopbackHost,
+  isLoopbackOrigin,
   tokensMatch,
 } from './mcpAuth';
 
@@ -23,6 +25,10 @@ interface Session {
   transport: SSEServerTransport;
   // Token the /sse request authenticated with; undefined if auth was off.
   token?: string;
+}
+
+function sendRpcError(res: Response, status: number, code: number, message: string): void {
+  res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
 }
 
 function listenOn(server: http.Server, port: number, host: string): Promise<void> {
@@ -41,56 +47,53 @@ function listenOn(server: http.Server, port: number, host: string): Promise<void
  */
 @Injectable({ providedIn: 'root' })
 export class McpService {
-  private server: McpServer;
   private sessions = new Map<string, Session>();
   private app: express.Application;
-  private toolCategories: ToolCategory[] = [];
   private servers: http.Server[] = [];
   // Set at start: true in localhost mode. Enables the Host-header check and
   // allows auth to be turned off.
   private localOnly = true;
-  // Interval for SSE keep-alive comments. Keeps idle proxies/NAT from reaping
-  // the stream and lets a failed write reveal a dead socket. See issue #8.
-  private readonly SSE_HEARTBEAT_INTERVAL_MS = 15000;
+  private readonly KEEPALIVE_INTERVAL_MS = 15000;
 
   constructor(
     public config: ConfigService,
     private execToolCategory: ExecToolCategory,
     private logger: McpLoggerService
   ) {
-    // Initialize MCP Server
-    this.server = new McpServer({
-      name: "Tabby",
-      version: "1.0.0"
-    });
-
-    // Register tool categories
-    // this.registerToolCategory(this.tabToolCategory);
-    this.registerToolCategory(this.execToolCategory);
-    
-    // Configure Express
     this.configureExpress();
   }
 
   /**
-   * Register a tool category with the MCP server
+   * A fresh MCP server with every tool registered. Each connection needs its
+   * own: an McpServer serves one transport at a time.
    */
-  private registerToolCategory(category: ToolCategory): void {
-    this.toolCategories.push(category);
-    
-    // Register all tools from the category
-    category.mcpTools.forEach(tool => {
-      const inputSchema = (tool.schema || {}) as z.ZodRawShape;
-
-      this.server.tool(
-        tool.name,
-        tool.description,
-        inputSchema,
-        async (args, extra) => tool.handler(args, extra)
-      );
-
-      this.logger.info(`Registered tool: ${tool.name} from category: ${category.name} with schema: ${JSON.stringify(inputSchema)}`);
+  private createMcpServer(): McpServer {
+    const server = new McpServer({
+      name: "Tabby",
+      version: "1.0.0"
     });
+    this.execToolCategory.mcpTools.forEach(tool => server.registerTool(
+      tool.name,
+      { description: tool.description, inputSchema: (tool.schema || {}) as z.ZodRawShape },
+      async (args, extra) => tool.handler(args, extra)
+    ));
+    // Mostly dropped connections and malformed requests, so not error level.
+    server.server.onerror = (err) => this.logger.warn('MCP server error:', err);
+    return server;
+  }
+
+  /**
+   * Write an SSE comment every interval while res is an open stream (/sse, or
+   * a /mcp response while its tool runs), until it closes. Keeps idle
+   * proxies/NAT from reaping the stream. See issue #8.
+   */
+  private keepAlive(res: Response): void {
+    const timer = setInterval(() => {
+      if (res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.write(": ping\n\n");
+      }
+    }, this.KEEPALIVE_INTERVAL_MS);
+    res.on("close", () => clearInterval(timer));
   }
 
   /**
@@ -131,51 +134,55 @@ export class McpService {
 
     this.app.use(this.requireAuth);
 
+    // Streamable HTTP, stateless: every POST gets its own server and transport,
+    // and the result comes back on the response stream of that POST.
+    this.app.post("/mcp", async (req: Request, res: Response) => {
+      const server = this.createMcpServer();
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on("close", () => server.close());
+      this.keepAlive(res);
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res);
+      } catch (err) {
+        this.logger.error('Error handling /mcp request:', err);
+        if (res.headersSent) {
+          res.destroy();
+        } else {
+          sendRpcError(res, 500, ErrorCode.InternalError, "Internal server error");
+        }
+      }
+    });
+
+    // Stateless mode has no server-initiated stream or session to delete.
+    this.app.all("/mcp", (_, res) => {
+      // -32000 (generic server error) is what the SDK itself sends for this.
+      sendRpcError(res.set('Allow', 'POST'), 405, -32000, "Method not allowed");
+    });
+
+    // Legacy SSE transport, kept for clients without Streamable HTTP support.
     this.app.get("/sse", async (req: Request, res: Response) => {
-      this.logger.info("Establishing new SSE connection");
       const transport = new SSEServerTransport(
         "/messages",
         res as unknown as ServerResponse<IncomingMessage>,
       );
       const sessionId = transport.sessionId;
-      this.logger.info(`New SSE connection established for sessionId ${sessionId}`);
-
       this.sessions.set(sessionId, { transport, token: res.locals.authToken });
+      this.logger.info(`SSE connection opened for sessionId ${sessionId}`);
 
-      let heartbeat: ReturnType<typeof setInterval> | undefined;
-      const cleanup = () => {
-        if (heartbeat) {
-          clearInterval(heartbeat);
-          heartbeat = undefined;
-        }
-        if (this.sessions.delete(sessionId)) {
-          this.logger.info(`SSE connection closed for sessionId ${sessionId}`);
-        }
-      };
-
-      res.on("close", cleanup);
-      res.on("error", (err) => {
-        this.logger.error(`SSE connection error for sessionId ${sessionId}:`, err);
-        cleanup();
+      res.on("close", () => {
+        this.sessions.delete(sessionId);
+        this.logger.info(`SSE connection closed for sessionId ${sessionId}`);
       });
+      res.on("error", (err) => this.logger.error(`SSE connection error for sessionId ${sessionId}:`, err));
+      this.keepAlive(res);
 
-      // Connect first so the SDK writes the SSE headers and initial endpoint
-      // event before we emit any keep-alive comments.
-      await this.server.connect(transport);
-
-      // Periodic SSE comment keeps the stream alive across idle gaps (e.g. while
-      // a long command runs) and surfaces a dead socket via a failed write,
-      // instead of silently writing a tool result into a closed connection.
-      heartbeat = setInterval(() => {
-        try {
-          if (!res.write(": ping\n\n") && (res.writableEnded || res.destroyed)) {
-            cleanup();
-          }
-        } catch (err) {
-          this.logger.error(`SSE heartbeat failed for sessionId ${sessionId}:`, err);
-          cleanup();
-        }
-      }, this.SSE_HEARTBEAT_INTERVAL_MS);
+      try {
+        await this.createMcpServer().connect(transport);
+      } catch (err) {
+        this.logger.error(`Failed to start SSE session ${sessionId}:`, err);
+        res.end();
+      }
     });
 
     // Configure API endpoints for tool access via HTTP
@@ -200,7 +207,8 @@ export class McpService {
 
   /**
    * Token check for every route registered after it. Reads config per request,
-   * so token and auth changes apply without a restart.
+   * so token and auth changes apply without a restart. With auth off, only
+   * requests without a foreign Origin pass, so other websites cannot get in.
    */
   private requireAuth = (req: Request, res: Response, next: NextFunction): void => {
     const token = this.config.store.mcp.authToken;
@@ -209,7 +217,7 @@ export class McpService {
       next();
       return;
     }
-    if (this.isAuthDisabled()) {
+    if (this.isAuthDisabled() && isLoopbackOrigin(req.headers.origin)) {
       next();
       return;
     }
@@ -248,21 +256,19 @@ export class McpService {
   private configureToolEndpoints(): void {
     console.log('Configuring tool endpoints...');
     // Add API endpoints for each tool for direct HTTP access
-    this.toolCategories.forEach(category => {
-      category.mcpTools.forEach(tool => {
-        console.log(`Configuring endpoint for tool: ${tool.name}`);
-        this.app.post(`/api/tool/${tool.name}`, express.json(), async (req: Request, res: Response) => {
-          try {
-            // Explicitly cast the body to any to match the handler's expected parameter type
-            const params: any = req.body;
-            this.logger.info(`Executing tool ${tool.name} with params: ${JSON.stringify(params)}`);  
-            const result = await tool.handler(params, {});
-            res.json(result);
-          } catch (error) {
-            this.logger.error(`Error executing tool ${tool.name}:`, error);
-            res.status(500).json({ error: error.message });
-          }
-        });
+    this.execToolCategory.mcpTools.forEach(tool => {
+      console.log(`Configuring endpoint for tool: ${tool.name}`);
+      this.app.post(`/api/tool/${tool.name}`, express.json(), async (req: Request, res: Response) => {
+        try {
+          // Explicitly cast the body to any to match the handler's expected parameter type
+          const params: any = req.body;
+          this.logger.info(`Executing tool ${tool.name} with params: ${JSON.stringify(params)}`);  
+          const result = await tool.handler(params, {});
+          res.json(result);
+        } catch (error) {
+          this.logger.error(`Error executing tool ${tool.name}:`, error);
+          res.status(500).json({ error: error.message });
+        }
       });
     });
   }
