@@ -20,7 +20,7 @@
   "author": "Pham Tien Thuan",
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.8.0",
+    "@modelcontextprotocol/sdk": "1.22.0",
     "@xterm/addon-serialize": "^0.12.0",
     "cors": "^2.8.5",
     "express": "^4.18.2",
